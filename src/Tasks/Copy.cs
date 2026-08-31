@@ -319,7 +319,26 @@ namespace Microsoft.Build.Tasks
                 MakeFileWriteable(destinationFileState, true);
             }
 
-            if (!Traits.Instance.EscapeHatches.CopyWithoutDelete &&
+            // Deleting an existing destination before writing to it is not bookkeeping; it is load
+            // bearing in two separate ways, and MSBUILDCOPYWITHOUTDELETE (dotnet/msbuild#9257) must
+            // not opt out of either of them:
+            //
+            //   1. CreateHardLink / CreateSymbolicLink on Windows, and link() / symlink() elsewhere,
+            //      all fail when the destination name already exists. They have no "replace" mode.
+            //      Skipping the delete therefore does not make linking cheaper, it makes linking fail
+            //      and silently fall back to a full File.Copy further down.
+            //   2. File.Copy(..., overwrite: true) opens the existing destination and writes through
+            //      it. When that destination is itself a link, the link's *target* is overwritten
+            //      rather than the link being replaced. That is the NuGet cache corruption reported
+            //      in dotnet/msbuild#8273 and fixed by dotnet/msbuild#8275.
+            //
+            // Case 2 is only detectable here for reparse points. A destination that is a plain hard
+            // link is indistinguishable from an ordinary file without opening a handle, so the escape
+            // hatch remains unsafe in that case; see the remarks on EscapeHatches.CopyWithoutDelete.
+            if ((!Traits.Instance.EscapeHatches.CopyWithoutDelete ||
+                 UseHardlinksIfPossible ||
+                 UseSymboliclinksIfPossible ||
+                 destinationFileState.IsReparsePoint) &&
                 destinationFileState.FileExists &&
                 !destinationFileState.IsReadOnly)
             {
