@@ -73,6 +73,11 @@ namespace Microsoft.Build.Tasks
             public readonly bool IsReadOnly;
 
             /// <summary>
+            /// True if the path is a reparse point, for example a symbolic link or a junction.
+            /// </summary>
+            public readonly bool IsReparsePoint;
+
+            /// <summary>
             /// Exception thrown on creation
             /// </summary>
             private readonly Exception _exceptionThrown;
@@ -142,6 +147,7 @@ namespace Microsoft.Build.Tasks
                         IsDirectory = ((FILE_FLAGS_AND_ATTRIBUTES)data.dwFileAttributes & FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_DIRECTORY) != 0;
                         IsReadOnly = !IsDirectory
                                       && ((FILE_FLAGS_AND_ATTRIBUTES)data.dwFileAttributes & FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_READONLY) != 0;
+                        IsReparsePoint = ((FILE_FLAGS_AND_ATTRIBUTES)data.dwFileAttributes & FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_REPARSE_POINT) != 0;
                         LastWriteTimeUtc = DateTime.FromFileTimeUtc(data.ftLastWriteTime.ToLong());
                         Length = IsDirectory ? 0 : ((long)((ulong)data.nFileSizeHigh << 32) | data.nFileSizeLow);
                     }
@@ -155,6 +161,7 @@ namespace Microsoft.Build.Tasks
                             // Use FileInfo to get readonly and last write date
                             Exists = true;
                             IsReadOnly = fileInfo.IsReadOnly;
+                            IsReparsePoint = (fileInfo.Attributes & FileAttributes.ReparsePoint) != 0;
                             LastWriteTimeUtc = fileInfo.LastWriteTimeUtc;
                             Length = fileInfo.Length;
                         }
@@ -168,6 +175,7 @@ namespace Microsoft.Build.Tasks
                                 Exists = true;
                                 IsDirectory = true;
                                 IsReadOnly = false;
+                                IsReparsePoint = (directoryInfo.Attributes & FileAttributes.ReparsePoint) != 0;
                                 LastWriteTimeUtc = directoryInfo.LastWriteTimeUtc;
                             }
                         }
@@ -258,6 +266,13 @@ namespace Microsoft.Build.Tasks
         /// Throws if file does not exist.
         /// </summary>
         internal bool IsReadOnly => !DirectoryExists && _data.Value.IsReadOnly;
+
+        /// <summary>
+        /// Whether the path is a reparse point, such as a symbolic link or a junction.
+        /// Read from the attribute data already fetched for this <see cref="FileState"/>,
+        /// so it costs no additional filesystem access.
+        /// </summary>
+        internal bool IsReparsePoint => _data.Value.Exists && _data.Value.IsReparsePoint;
 
         /// <summary>
         /// Whether the file exists.
