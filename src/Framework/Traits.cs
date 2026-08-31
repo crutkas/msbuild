@@ -301,6 +301,18 @@ namespace Microsoft.Build.Framework
         /// <summary>
         /// When copying over an existing file, copy directly into the existing file rather than deleting and recreating.
         /// </summary>
+        /// <remarks>
+        /// Opt-in only, and deliberately not the default. Skipping the delete measurably reduces the number of
+        /// filesystem namespace operations the Copy task performs, but the delete is what stops
+        /// <c>File.Copy(..., overwrite: true)</c> from writing *through* a destination that is itself a link and
+        /// corrupting that link's target - see dotnet/msbuild#8273, fixed by dotnet/msbuild#8275. This hatch was
+        /// added by dotnet/msbuild#9257 as a workaround for dotnet/msbuild#9250.
+        ///
+        /// The Copy task still deletes the destination when it can prove the delete is required: when a hard or
+        /// symbolic link is about to be created (link creation fails outright over an existing name), and when the
+        /// destination is a reparse point. A destination that is a plain hard link cannot be recognized without
+        /// opening a handle to it, so enabling this hatch can still corrupt the other names sharing that file.
+        /// </remarks>
         public readonly bool CopyWithoutDelete = Environment.GetEnvironmentVariable("MSBUILDCOPYWITHOUTDELETE") == "1";
 
         /// <summary>

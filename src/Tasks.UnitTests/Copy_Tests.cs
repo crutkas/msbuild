@@ -3127,6 +3127,112 @@ namespace Microsoft.Build.UnitTests
             File.Exists(sourceFile2.Path).ShouldBeTrue();
         }
 
+        /// <summary>
+        /// MSBUILDCOPYWITHOUTDELETE must not suppress the delete when a hard link is being created.
+        /// CreateHardLink (and link() on Unix) fails outright over an existing destination name, so
+        /// skipping the delete there does not save work, it silently downgrades the requested link
+        /// into a full file copy.
+        /// </summary>
+        [Fact]
+        public void CopyWithoutDeleteStillCreatesHardLinkOverExistingDestination()
+        {
+            using TestEnvironment env = TestEnvironment.Create(_testOutputHelper);
+
+            env.SetEnvironmentVariable("MSBUILDCOPYWITHOUTDELETE", "1");
+            Traits.UpdateFromEnvironment();
+
+            try
+            {
+                TransientTestFile source = env.CreateFile("source.tmp", "This is a source temp file.");
+                TransientTestFile destination = env.CreateFile("destination.tmp", "This is a destination temp file.");
+
+                var t = new Copy
+                {
+                    TaskEnvironment = TaskEnvironmentHelper.CreateForTest(),
+                    RetryDelayMilliseconds = 1, // speed up tests!
+                    BuildEngine = new MockEngine(_testOutputHelper),
+                    SourceFiles = new ITaskItem[] { new TaskItem(source.Path) },
+                    DestinationFiles = new ITaskItem[] { new TaskItem(destination.Path) },
+                    SkipUnchangedFiles = false,
+                    UseHardlinksIfPossible = true,
+                    ErrorIfLinkFails = true,
+                };
+
+                t.Execute().ShouldBeTrue();
+
+                // If a hard link was really created, both names share one file, so a write through
+                // the source is observable through the destination. A fallback copy would not be.
+                File.WriteAllText(source.Path, "This is another source temp file.");
+                File.ReadAllText(destination.Path).ShouldBe("This is another source temp file.");
+            }
+            finally
+            {
+                env.SetEnvironmentVariable("MSBUILDCOPYWITHOUTDELETE", null);
+                Traits.UpdateFromEnvironment();
+            }
+        }
+
+        /// <summary>
+        /// MSBUILDCOPYWITHOUTDELETE must not suppress the delete when the destination is a reparse
+        /// point. File.Copy(..., overwrite: true) follows the link and overwrites its target, which
+        /// is the corruption reported in dotnet/msbuild#8273.
+        /// </summary>
+        [RequiresSymbolicLinksFact]
+        public void CopyWithoutDeleteDoesNotCorruptSymbolicLinkTarget()
+        {
+            using TestEnvironment env = TestEnvironment.Create(_testOutputHelper);
+
+            env.SetEnvironmentVariable("MSBUILDCOPYWITHOUTDELETE", "1");
+            Traits.UpdateFromEnvironment();
+
+            try
+            {
+                TransientTestFile sourceFile1 = env.CreateFile("source1.tmp", "This is the first source temp file.");
+                TransientTestFile sourceFile2 = env.CreateFile("source2.tmp", "This is the second source temp file.");
+                TransientTestFolder destFolder = env.CreateFolder(createFolder: false);
+                string destFile = Path.Combine(destFolder.Path, "The Destination");
+
+                // Make the destination a symbolic link pointing at the first source file.
+                var t = new Copy
+                {
+                    TaskEnvironment = TaskEnvironmentHelper.CreateForTest(),
+                    RetryDelayMilliseconds = 1, // speed up tests!
+                    BuildEngine = new MockEngine(_testOutputHelper),
+                    SourceFiles = new ITaskItem[] { new TaskItem(sourceFile1.Path) },
+                    DestinationFiles = new ITaskItem[] { new TaskItem(destFile) },
+                    SkipUnchangedFiles = false,
+                    UseSymboliclinksIfPossible = true,
+                    ErrorIfLinkFails = true,
+                };
+
+                t.Execute().ShouldBeTrue();
+                (File.GetAttributes(destFile) & FileAttributes.ReparsePoint).ShouldNotBe(default(FileAttributes));
+
+                // Now copy a different file over that symbolic link without requesting a link.
+                t = new Copy
+                {
+                    TaskEnvironment = TaskEnvironmentHelper.CreateForTest(),
+                    RetryDelayMilliseconds = 1, // speed up tests!
+                    BuildEngine = new MockEngine(_testOutputHelper),
+                    SourceFiles = new ITaskItem[] { new TaskItem(sourceFile2.Path) },
+                    DestinationFiles = new ITaskItem[] { new TaskItem(destFile) },
+                    SkipUnchangedFiles = false,
+                };
+
+                t.Execute().ShouldBeTrue();
+
+                File.ReadAllText(destFile).ShouldBe("This is the second source temp file.");
+
+                // The link target must not have been written through.
+                File.ReadAllText(sourceFile1.Path).ShouldBe("This is the first source temp file.");
+            }
+            finally
+            {
+                env.SetEnvironmentVariable("MSBUILDCOPYWITHOUTDELETE", null);
+                Traits.UpdateFromEnvironment();
+            }
+        }
+
         internal sealed class CopyMonitor
         {
             internal int copyCount;
