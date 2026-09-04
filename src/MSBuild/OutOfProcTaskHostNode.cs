@@ -1330,7 +1330,10 @@ namespace Microsoft.Build.CommandLine
             _lastAppliedConfigEnvironment = null;
 
             // Sidecar TaskHost will persist after the build is done.
-            if (_nodeReuse)
+            // Gate on both the launch-time reuse flag AND the request in the packet: an explicit
+            // non-reuse request (e.g. `dotnet build-server shutdown`, which sends PrepareForReuse:false)
+            // must be honoured even when the node was launched with node reuse enabled.
+            if (_nodeReuse && buildComplete.PrepareForReuse)
             {
                 _shutdownReason = NodeEngineShutdownReason.BuildCompleteReuse;
             }
