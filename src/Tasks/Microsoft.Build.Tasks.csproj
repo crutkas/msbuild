@@ -174,6 +174,7 @@
     <Compile Include="FileIO\VerifyFileHash.cs" />
     <Compile Include="FileState.cs" />
     <Compile Include="Copy.cs" />
+    <Compile Include="NativeMethods.AtomicHardLink.cs" />
     <Compile Include="CreateCSharpManifestResourceName.cs" />
     <Compile Include="CreateVisualBasicManifestResourceName.cs" />
     <Compile Include="CreateItem.cs" />

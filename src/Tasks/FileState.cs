@@ -72,6 +72,8 @@ namespace Microsoft.Build.Tasks
             /// </summary>
             public readonly bool IsReadOnly;
 
+            public readonly bool IsReparsePoint;
+
             /// <summary>
             /// Exception thrown on creation
             /// </summary>
@@ -139,6 +141,7 @@ namespace Microsoft.Build.Tasks
                         }
 
                         Exists = true;
+                        IsReparsePoint = ((FILE_FLAGS_AND_ATTRIBUTES)data.dwFileAttributes & FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_REPARSE_POINT) != 0;
                         IsDirectory = ((FILE_FLAGS_AND_ATTRIBUTES)data.dwFileAttributes & FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_DIRECTORY) != 0;
                         IsReadOnly = !IsDirectory
                                       && ((FILE_FLAGS_AND_ATTRIBUTES)data.dwFileAttributes & FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_READONLY) != 0;
@@ -154,6 +157,7 @@ namespace Microsoft.Build.Tasks
                         {
                             // Use FileInfo to get readonly and last write date
                             Exists = true;
+                            IsReparsePoint = (fileInfo.Attributes & FileAttributes.ReparsePoint) != 0;
                             IsReadOnly = fileInfo.IsReadOnly;
                             LastWriteTimeUtc = fileInfo.LastWriteTimeUtc;
                             Length = fileInfo.Length;
@@ -258,6 +262,8 @@ namespace Microsoft.Build.Tasks
         /// Throws if file does not exist.
         /// </summary>
         internal bool IsReadOnly => !DirectoryExists && _data.Value.IsReadOnly;
+
+        internal bool IsReparsePoint => _data.Value.IsReparsePoint;
 
         /// <summary>
         /// Whether the file exists.

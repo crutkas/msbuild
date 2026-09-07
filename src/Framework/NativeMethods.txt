@@ -30,6 +30,8 @@ FACILITY_CODE
 FILE_ACCESS_RIGHTS
 FILE_CREATION_DISPOSITION
 FILE_FLAGS_AND_ATTRIBUTES
+FILE_LINK_INFORMATION
+FILE_LINK_REPLACE_IF_EXISTS
 FILE_MAP
 FILE_SHARE_MODE
 FILETIME
@@ -48,6 +50,7 @@ GetEnvironmentStringsW
 GetErrorInfo
 GetFileAttributes
 GetFileAttributesEx
+GetFileInformationByHandle
 GetFileTime
 GetFileType
 GetFileVersion
@@ -95,6 +98,7 @@ MEMORYSTATUSEX
 MOVE_FILE_FLAGS
 MoveFileEx
 NtQueryInformationProcess
+NtSetInformationFile
 OpenProcess
 PAGE_PROTECTION_FLAGS
 PathMatchSpecEx
@@ -119,6 +123,7 @@ RmEndSession
 RmGetList
 RmRegisterResources
 RmStartSession
+RtlNtStatusToDosError
 RPC_C_AUTHN_LEVEL
 RPC_C_AUTHN_WINNT
 RPC_C_AUTHZ_NONE

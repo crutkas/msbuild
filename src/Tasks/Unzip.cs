@@ -2,6 +2,9 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+#if NET
+using System.Collections.Generic;
+#endif
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -41,6 +44,12 @@ namespace Microsoft.Build.Tasks
         /// Stores the exclude patterns after parsing.
         /// </summary>
         private string[] _excludePatterns;
+
+#if NET
+        internal const string HandleMetadataEnvVar = "MSBUILDUNZIPHANDLEMETADATA";
+        internal Dictionary<string, int> FileApiCounts { get; private set; }
+        private bool _useHandleMetadata;
+#endif
 
         /// <summary>
         /// Gets or sets a <see cref="ITaskItem"/> with a destination folder path to unzip the files to.
@@ -88,6 +97,12 @@ namespace Microsoft.Build.Tasks
         /// <inheritdoc cref="Task.Execute"/>
         public override bool Execute()
         {
+#if NET
+            _useHandleMetadata = TaskEnvironment.GetEnvironmentVariable(HandleMetadataEnvVar) == "1";
+            FileApiCounts = TaskEnvironment.GetEnvironmentVariable("MSBUILDFILEAPIDIAGNOSTICS") == "1"
+                ? new Dictionary<string, int>(StringComparer.Ordinal)
+                : null;
+#endif
             DirectoryInfo destinationDirectory;
             try
             {
@@ -274,17 +289,43 @@ namespace Microsoft.Build.Tasks
 #else
                     using (Stream destination = File.Open(destinationPath.FullName, FileMode.Create, FileAccess.Write, FileShare.None))
 #endif
-#pragma warning disable CA2025 // Do not pass 'IDisposable' instances into unawaited tasks
-                    using (Stream stream = zipArchiveEntry.Open())
                     {
-                        stream.CopyToAsync(destination, _DefaultCopyBufferSize, _cancellationToken.Token)
-                            .ConfigureAwait(continueOnCapturedContext: false)
-                            .GetAwaiter()
-                            .GetResult();
-                    }
+#pragma warning disable CA2025 // Do not pass 'IDisposable' instances into unawaited tasks
+                        using (Stream stream = zipArchiveEntry.Open())
+                        {
+                            stream.CopyToAsync(destination, _DefaultCopyBufferSize, _cancellationToken.Token)
+                                .ConfigureAwait(continueOnCapturedContext: false)
+                                .GetAwaiter()
+                                .GetResult();
+                        }
 #pragma warning restore CA2025
 
-                    destinationPath.LastWriteTimeUtc = zipArchiveEntry.LastWriteTime.UtcDateTime;
+#if NET
+                        if (_useHandleMetadata)
+                        {
+                            // Flush managed buffers before stamping; Dispose must not write newer data afterwards.
+                            destination.Flush();
+                            File.SetLastWriteTimeUtc(destination.SafeFileHandle, zipArchiveEntry.LastWriteTime.UtcDateTime);
+                            if (FileApiCounts is not null)
+                            {
+                                FileApiCounts["handle-timestamp"] = FileApiCounts.GetValueOrDefault("handle-timestamp") + 1;
+                            }
+                        }
+#endif
+                    }
+
+#if NET
+                    if (!_useHandleMetadata)
+#endif
+                    {
+                        destinationPath.LastWriteTimeUtc = zipArchiveEntry.LastWriteTime.UtcDateTime;
+#if NET
+                        if (FileApiCounts is not null)
+                        {
+                            FileApiCounts["path-timestamp"] = FileApiCounts.GetValueOrDefault("path-timestamp") + 1;
+                        }
+#endif
+                    }
                 }
                 catch (IOException e)
                 {

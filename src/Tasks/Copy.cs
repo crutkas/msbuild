@@ -120,6 +120,12 @@ namespace Microsoft.Build.Tasks
         /// </summary>
         private bool _alwaysRetryCopy;
 
+#if FEATURE_WINDOWSINTEROP && NET
+        internal const string AtomicHardlinksEnvVar = "MSBUILDCOPYATOMICHARDLINKS";
+        private bool _useAtomicHardlinks;
+#endif
+        internal ConcurrentDictionary<string, int> FileApiCounts { get; private set; }
+
         private static readonly bool s_copyInParallel = GetParallelismFromEnvironment();
 
         /// <summary>
@@ -319,21 +325,76 @@ namespace Microsoft.Build.Tasks
                 MakeFileWriteable(destinationFileState, true);
             }
 
-            if (!Traits.Instance.EscapeHatches.CopyWithoutDelete &&
+            bool symbolicLinkCreated = false;
+            bool hardLinkCreated = false;
+            bool safeLinkFallback = false;
+            string errorMessage = string.Empty;
+
+#if FEATURE_WINDOWSINTEROP && NET
+            if (_useAtomicHardlinks && NativeMethodsShared.IsWindows)
+            {
+                // The opt-in link policy must remain safe even when CopyWithoutDelete is also set.
+                safeLinkFallback = true;
+                if (destinationFileState.FileExists && !destinationFileState.IsReadOnly)
+                {
+                    FileApiCounts?.AddOrUpdate("considered", 1, static (_, count) => count + 1);
+                    NativeMethods.AtomicHardLinkResult result = NativeMethods.AtomicHardLinkResult.Unsupported;
+                    WIN32_ERROR error = WIN32_ERROR.ERROR_SUCCESS;
+                    bool attempted = false;
+                    if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763))
+                    {
+                        result = NativeMethods.AtomicHardLinkResult.Ineligible;
+                        if (!sourceFileState.IsReparsePoint && !destinationFileState.IsReparsePoint)
+                        {
+                            result = NativeMethods.TryMakeAtomicHardLink(destinationFileState.Path, sourceFileState.Path, out error, out attempted);
+                        }
+                    }
+
+                    if (attempted)
+                    {
+                        FileApiCounts?.AddOrUpdate("attempted", 1, static (_, count) => count + 1);
+                    }
+
+                    hardLinkCreated = result == NativeMethods.AtomicHardLinkResult.Succeeded;
+                    FileApiCounts?.AddOrUpdate(result.ToString(), 1, static (_, count) => count + 1);
+                    if (error != WIN32_ERROR.ERROR_SUCCESS)
+                    {
+                        FileApiCounts?.AddOrUpdate($"error:{(uint)error}", 1, static (_, count) => count + 1);
+                    }
+                }
+            }
+#endif
+
+            if (!hardLinkCreated && (safeLinkFallback || !Traits.Instance.EscapeHatches.CopyWithoutDelete) &&
                 destinationFileState.FileExists &&
                 !destinationFileState.IsReadOnly)
             {
-                FileUtilities.DeleteNoThrow(destinationFileState.Path);
+                if (safeLinkFallback)
+                {
+                    // A failed unlink must enter the existing retry/error path, never a write through an old link.
+                    File.Delete(destinationFileState.Path);
+                }
+                else
+                {
+                    FileUtilities.DeleteNoThrow(destinationFileState.Path);
+                }
             }
-
-            bool symbolicLinkCreated = false;
-            bool hardLinkCreated = false;
-            string errorMessage = string.Empty;
 
             // Create hard links if UseHardlinksIfPossible is true
             if (UseHardlinksIfPossible)
             {
-                TryCopyViaLink(HardLinkComment, MessageImportance.Normal, sourceFileState, destinationFileState, out hardLinkCreated, ref errorMessage, (source, destination, errMessage) => NativeMethods.MakeHardLink(destination, source, ref errorMessage, Log));
+                if (hardLinkCreated)
+                {
+                    Log.LogMessage(MessageImportance.Normal, HardLinkComment, sourceFileState.Path, destinationFileState.Path);
+                }
+                else
+                {
+                    TryCopyViaLink(HardLinkComment, MessageImportance.Normal, sourceFileState, destinationFileState, out hardLinkCreated, ref errorMessage, (source, destination, errMessage) => NativeMethods.MakeHardLink(destination, source, ref errorMessage, Log));
+                    if (hardLinkCreated)
+                    {
+                        FileApiCounts?.AddOrUpdate("legacy-hardlink", 1, static (_, count) => count + 1);
+                    }
+                }
                 if (!hardLinkCreated)
                 {
                     if (UseSymboliclinksIfPossible)
@@ -377,7 +438,16 @@ namespace Microsoft.Build.Tasks
                 // Do not log a fake command line as well, as it's superfluous, and also potentially expensive
                 Log.LogMessage(MessageImportance.Normal, FileComment, sourceFileState.Path, destinationFileState.Path);
 
-                File.Copy(sourceFileState.Path, destinationFileState.Path, true);
+#if FEATURE_WINDOWSINTEROP && NET
+                if (safeLinkFallback && destinationFileState.IsReadOnly)
+                {
+                    // Preserve access-denied retry behavior without ever opening an old link for writing.
+                    NativeMethodsShared.ThrowExceptionForErrorCode((int)WIN32_ERROR.ERROR_ACCESS_DENIED);
+                }
+#endif
+                // A non-overwriting copy also rejects a link inserted after the unlink.
+                File.Copy(sourceFileState.Path, destinationFileState.Path, overwrite: !safeLinkFallback);
+                FileApiCounts?.AddOrUpdate("byte-copy", 1, static (_, count) => count + 1);
             }
 
             // If the destinationFile file exists, then make sure it's read-write.
@@ -435,6 +505,10 @@ namespace Microsoft.Build.Tasks
             CopyFileWithState copyFile,
             bool copyInParallel)
         {
+            FileApiCounts = TaskEnvironment.GetEnvironmentVariable("MSBUILDFILEAPIDIAGNOSTICS") == "1"
+                ? new ConcurrentDictionary<string, int>(StringComparer.Ordinal)
+                : null;
+
             // If there are no source files then just return success.
             if (IsSourceSetEmpty())
             {
@@ -456,6 +530,9 @@ namespace Microsoft.Build.Tasks
 
             _alwaysRetryCopy = TaskEnvironment.GetEnvironmentVariable(AlwaysRetryEnvVar) != null;
 
+#if FEATURE_WINDOWSINTEROP && NET
+            _useAtomicHardlinks = UseHardlinksIfPossible && TaskEnvironment.GetEnvironmentVariable(AtomicHardlinksEnvVar) == "1";
+#endif
             // Env var sets the default for UseSymboliclinksIfPossible, but explicit task parameter wins.
             if (!_useSymboliclinksIfPossibleExplicitlySet
                 && TaskEnvironment.GetEnvironmentVariable("MSBuildUseSymboliclinksIfPossible") != null)
