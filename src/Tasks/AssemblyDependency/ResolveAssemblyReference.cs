@@ -63,6 +63,9 @@ namespace Microsoft.Build.Tasks
         /// </summary>
         internal SystemState _cache = null;
 
+        // The study harness attaches this observer only in untimed diagnostic invocations.
+        internal Action<string, string> CacheStudyObserver { get; set; }
+
         /// <summary>
         /// Construct
         /// </summary>
@@ -2487,6 +2490,14 @@ namespace Microsoft.Build.Tasks
                     // Load any prior saved state.
                     ReadStateFile(fileExists);
                     _cache.SetInstalledAssemblyInformation(installedAssemblyTableInfo);
+                    _cache.CacheStudyObserver = CacheStudyObserver;
+                    if (CacheStudyObserver is not null)
+                    {
+                        foreach (string path in _cache.instanceLocalFileStateCache.Keys)
+                        {
+                            CacheStudyObserver("state-input-entry", path);
+                        }
+                    }
 
                     // Cache delegates.
                     getAssemblyMetadata = _cache.CacheDelegate(getAssemblyMetadata);
@@ -2501,10 +2512,12 @@ namespace Microsoft.Build.Tasks
                     {
                         if (dependencyTable?.IsImmutableFile(path) == true)
                         {
+                            CacheStudyObserver?.Invoke("timestamp-immutable-hit", path);
                             // We don't want to perform I/O to see what the actual timestamp on disk is so we return a fixed made up value.
                             // Note that this value makes the file exist per the check in SystemState.FileTimestampIndicatesFileExists.
                             return SystemState.FileState.ImmutableFileLastModifiedMarker;
                         }
+                        CacheStudyObserver?.Invoke("timestamp-delegate", path);
                         return getLastWriteTime(path);
                     });
 
@@ -2513,6 +2526,7 @@ namespace Microsoft.Build.Tasks
                     getAssemblyName = _cache.CacheDelegate(path =>
                     {
                         AssemblyNameExtension assemblyName = dependencyTable?.GetImmutableFileAssemblyName(path);
+                        CacheStudyObserver?.Invoke(assemblyName is null ? "identity-delegate" : "identity-sdk-hit", path);
                         return assemblyName ?? originalGetAssemblyName(path);
                     });
 
@@ -2521,9 +2535,11 @@ namespace Microsoft.Build.Tasks
                     {
                         if (dependencyTable?.IsImmutableFile(path) == true)
                         {
+                            CacheStudyObserver?.Invoke("runtime-immutable-hit", path);
                             // There are no WinRT assemblies in the SDK, everything has the .NET metadata version.
                             return DotNetAssemblyRuntimeVersion;
                         }
+                        CacheStudyObserver?.Invoke("runtime-delegate", path);
                         return originalGetRuntimeVersion(path);
                     });
 

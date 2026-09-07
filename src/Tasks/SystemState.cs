@@ -112,6 +112,9 @@ namespace Microsoft.Build.Tasks
         /// </summary>
         private GetAssemblyRuntimeVersion getAssemblyRuntimeVersion;
 
+        // Attached only by the untimed study harness; no diagnostic data is persisted in RAR caches.
+        internal Action<string, string> CacheStudyObserver { get; set; }
+
         /// <summary>
         /// Class that holds the current file state.
         /// </summary>
@@ -370,11 +373,16 @@ namespace Microsoft.Build.Tasks
             // as calls to GetLastWriteTime can add up over hundreds and hundreds of files, we only check for
             // invalidation once per assembly per ResolveAssemblyReference session.
 
+            CacheStudyObserver?.Invoke("state-request", path);
             upToDateLocalFileStateCache.TryGetValue(path, out FileState state);
             if (state == null)
             {   // We haven't seen this file this ResolveAssemblyReference session
                 state = ComputeFileStateFromCachesAndDisk(path);
                 upToDateLocalFileStateCache[path] = state;
+            }
+            else
+            {
+                CacheStudyObserver?.Invoke("state-task-hit", path);
             }
 
             return state;
@@ -392,6 +400,7 @@ namespace Microsoft.Build.Tasks
             // If the process-wide cache contains an up-to-date FileState, always use it.
             if (isProcessFileStateUpToDate)
             {
+                CacheStudyObserver?.Invoke("state-process-hit", path);
                 // For the next build, we may be using a different process. Update the file cache if the entry is worth persisting.
                 if (cachedProcessFileState.IsWorthPersisting)
                 {
@@ -408,6 +417,7 @@ namespace Microsoft.Build.Tasks
             }
             if (isInstanceFileStateUpToDate)
             {
+                CacheStudyObserver?.Invoke("state-input-hit", path);
                 if (cachedInstanceFileState.IsWorthPersisting)
                 {
                     // Remember that this FileState was actually used by adding it to the outgoing dictionary.
@@ -433,6 +443,7 @@ namespace Microsoft.Build.Tasks
 
         private FileState InitializeFileState(string path, DateTime lastModified)
         {
+            CacheStudyObserver?.Invoke("state-created", path);
             var fileState = new FileState(lastModified);
 
             // Dirty the instance-local cache only with entries that are worth persisting.
@@ -469,6 +480,7 @@ namespace Microsoft.Build.Tasks
 
                         if (String.Equals(path, pathFromRedistList, StringComparison.OrdinalIgnoreCase))
                         {
+                            CacheStudyObserver?.Invoke("identity-redist-hit", path);
                             return new AssemblyNameExtension(a.FullName);
                         }
                     }
@@ -484,6 +496,7 @@ namespace Microsoft.Build.Tasks
             {
                 if (fileState.Assembly == null)
                 {
+                    CacheStudyObserver?.Invoke("identity-cache-miss", path);
                     fileState.Assembly = getAssemblyName(path);
 
                     // Certain assemblies, like mscorlib may not have metadata.
@@ -520,6 +533,7 @@ namespace Microsoft.Build.Tasks
             {
                 if (String.IsNullOrEmpty(fileState.RuntimeVersion))
                 {
+                    CacheStudyObserver?.Invoke("runtime-cache-miss", path);
                     fileState.RuntimeVersion = getAssemblyRuntimeVersion(path);
                     if (fileState.IsWorthPersisting)
                     {
@@ -553,6 +567,7 @@ namespace Microsoft.Build.Tasks
             {
                 if (fileState.dependencies == null)
                 {
+                    CacheStudyObserver?.Invoke("metadata-delegate", path);
                     getAssemblyMetadata(
                         path,
                         assemblyMetadataCache,
