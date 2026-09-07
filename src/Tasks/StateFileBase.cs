@@ -95,20 +95,22 @@ namespace Microsoft.Build.Tasks
         /// <remarks>
         /// Prioritize using the AbsolutePath overload of this method. This method is still used by unenlightened tasks, but new code should use the AbsolutePath overload.
         /// </remarks>
-        internal static T DeserializeCache<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>(string stateFile, TaskLoggingHelper log) where T : StateFileBase
+        internal static T DeserializeCache<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>(
+            string stateFile, TaskLoggingHelper log, Func<ITranslator, T> factory = null) where T : StateFileBase
         {
             if (string.IsNullOrEmpty(stateFile))
             {
                 return null;
             }
 
-            return DeserializeCache<T>(new AbsolutePath(stateFile, ignoreRootedCheck: true), log);
+            return DeserializeCache<T>(new AbsolutePath(stateFile, ignoreRootedCheck: true), log, factory);
         }
 
         /// <summary>
         /// Reads the specified file from disk into a StateFileBase derived object.
         /// </summary>
-        internal static T DeserializeCache<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>(AbsolutePath stateFile, TaskLoggingHelper log) where T : StateFileBase
+        internal static T DeserializeCache<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>(
+            AbsolutePath stateFile, TaskLoggingHelper log, Func<ITranslator, T> factory = null) where T : StateFileBase
         {
             T retVal = null;
 
@@ -131,13 +133,20 @@ namespace Microsoft.Build.Tasks
                             return null;
                         }
 
-                        var constructors = typeof(T).GetConstructors();
-                        foreach (var constructor in constructors)
+                        if (factory is not null)
                         {
-                            var parameters = constructor.GetParameters();
-                            if (parameters.Length == 1 && parameters[0].ParameterType == typeof(ITranslator))
+                            retVal = factory(translator);
+                        }
+                        else
+                        {
+                            var constructors = typeof(T).GetConstructors();
+                            foreach (var constructor in constructors)
                             {
-                                retVal = constructor.Invoke([translator]) as T;
+                                var parameters = constructor.GetParameters();
+                                if (parameters.Length == 1 && parameters[0].ParameterType == typeof(ITranslator))
+                                {
+                                    retVal = constructor.Invoke([translator]) as T;
+                                }
                             }
                         }
 

@@ -165,3 +165,17 @@ By default, there are ten locations RAR will search (four if using the .NET SDK)
 A common situation is MSBuild gives a warning about different versions of the same assembly being used by different references. The solution often involves adding a binding redirect to the app.config file.
 
 A useful way to investigate these conflicts is to search in MSBuild Structured Log Viewer for "There was a conflict". It will show you detailed information about which references needed which versions of the assembly in question.
+
+## Experimental cache path keys
+
+`MSBUILDRARCACHEPATHKEYS=1` enables a default-off measurement prototype. It normalizes
+separator spellings in cache keys for ordinary absolute Windows drive paths, using
+ordinal keys so that case-sensitive names remain distinct. It does not rewrite the
+paths passed to filesystem or assembly-reading delegates. Unix backslashes, UNC and
+device paths, and dot segments are not normalized.
+
+The prototype retains timestamp invalidation and version-6 cache encoding. Ambiguous
+legacy separator entries are re-read. Case-distinct pairs are not persisted because
+older cache readers cannot distinguish them. The prototype has its own process cache,
+so enabled and disabled tasks do not share incompatible key semantics. This does not
+add SDK manifest integration or change the existing used-entry-only write-back policy.

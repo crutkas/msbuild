@@ -28,7 +28,7 @@ namespace Microsoft.Build.Tasks
         /// Cache at the SystemState instance level. Has the same contents as <see cref="instanceLocalFileStateCache"/>.
         /// It acts as a flag to enforce that an entry has been checked for staleness only once.
         /// </summary>
-        private Dictionary<string, FileState> upToDateLocalFileStateCache = new Dictionary<string, FileState>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, FileState> upToDateLocalFileStateCache;
 
         /// <summary>
         /// Cache at the SystemState instance level.
@@ -39,19 +39,19 @@ namespace Microsoft.Build.Tasks
         /// After execution, <see cref="instanceLocalOutgoingFileStateCache"/> is serialized and written to disk if it's different from
         /// what we originally deserialized into this field.
         /// </remarks>
-        internal Dictionary<string, FileState> instanceLocalFileStateCache = new Dictionary<string, FileState>(StringComparer.OrdinalIgnoreCase);
+        internal Dictionary<string, FileState> instanceLocalFileStateCache;
 
         /// <summary>
         /// Cache at the SystemState instance level. It is serialized to disk and reused between instances via <see cref="instanceLocalFileStateCache"/>.
         /// </summary>
-        internal Dictionary<string, FileState> instanceLocalOutgoingFileStateCache = new Dictionary<string, FileState>(StringComparer.OrdinalIgnoreCase);
+        internal Dictionary<string, FileState> instanceLocalOutgoingFileStateCache;
 
         /// <summary>
         /// LastModified information is purely instance-local. It doesn't make sense to
         /// cache this for long periods of time since there's no way (without actually
         /// calling File.GetLastWriteTimeUtc) to tell whether the cache is out-of-date.
         /// </summary>
-        private Dictionary<string, DateTime> instanceLocalLastModifiedCache = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTime> instanceLocalLastModifiedCache;
 
         /// <summary>
         /// DirectoryExists information is purely instance-local. It doesn't make sense to
@@ -71,6 +71,16 @@ namespace Microsoft.Build.Tasks
         /// Additional level of caching kept at the process level.
         /// </summary>
         private static readonly ConcurrentDictionary<string, FileState> s_processWideFileStateCache = new ConcurrentDictionary<string, FileState>(StringComparer.OrdinalIgnoreCase);
+
+        private static class NormalizedProcessCache
+        {
+            internal static readonly ConcurrentDictionary<string, FileState> Files = new(StringComparer.Ordinal);
+        }
+
+        private readonly bool _normalizePathKeys;
+
+        private ConcurrentDictionary<string, FileState> ProcessWideFileStateCache =>
+            _normalizePathKeys ? NormalizedProcessCache.Files : s_processWideFileStateCache;
 
         /// <summary>
         /// XML tables of installed assemblies.
@@ -239,11 +249,25 @@ namespace Microsoft.Build.Tasks
         /// <summary>
         /// Construct.
         /// </summary>
-        public SystemState()
+        public SystemState() : this(normalizePathKeys: false)
         {
         }
 
-        public SystemState(ITranslator translator)
+        internal SystemState(bool normalizePathKeys)
+        {
+            _normalizePathKeys = normalizePathKeys;
+            StringComparer comparer = normalizePathKeys ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            upToDateLocalFileStateCache = new(comparer);
+            instanceLocalFileStateCache = new(comparer);
+            instanceLocalOutgoingFileStateCache = new(comparer);
+            instanceLocalLastModifiedCache = new(comparer);
+        }
+
+        public SystemState(ITranslator translator) : this(translator, normalizePathKeys: false)
+        {
+        }
+
+        internal SystemState(ITranslator translator, bool normalizePathKeys) : this(normalizePathKeys)
         {
             Translate(translator);
         }
@@ -271,10 +295,24 @@ namespace Microsoft.Build.Tasks
                 throw new NullReferenceException(nameof(instanceLocalFileStateCache));
             }
 
-            translator.TranslateDictionary(
-                ref (translator.Mode == TranslationDirection.WriteToStream) ? ref instanceLocalOutgoingFileStateCache : ref instanceLocalFileStateCache,
-                StringComparer.OrdinalIgnoreCase,
-                (t) => new FileState(t));
+            if (_normalizePathKeys)
+            {
+                Dictionary<string, FileState> states = translator.Mode == TranslationDirection.WriteToStream
+                    ? GetLegacyCompatibleOutgoingStates()
+                    : null;
+                translator.TranslateDictionary(ref states, StringComparer.Ordinal, (t) => new FileState(t));
+                if (translator.Mode == TranslationDirection.ReadFromStream)
+                {
+                    instanceLocalFileStateCache = NormalizeIncomingStates(states);
+                }
+            }
+            else
+            {
+                translator.TranslateDictionary(
+                    ref (translator.Mode == TranslationDirection.WriteToStream) ? ref instanceLocalOutgoingFileStateCache : ref instanceLocalFileStateCache,
+                    StringComparer.OrdinalIgnoreCase,
+                    (t) => new FileState(t));
+            }
 
             // IsDirty should be false for either direction. Either this cache was brought
             // up-to-date with the on-disk cache or vice versa. Either way, they agree.
@@ -292,6 +330,82 @@ namespace Microsoft.Build.Tasks
         {
             get { return isDirty; }
             set { isDirty = value; }
+        }
+
+        internal static string NormalizeCachePathKey(string path)
+        {
+            // Only ordinary absolute DOS paths have separator equivalence here. In particular, do not
+            // rewrite Unix literal backslashes, device namespaces, case, or dot/reparse traversal.
+            return NativeMethodsShared.IsWindows
+                && path.Length >= 3
+                && path[0] is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z')
+                && path[1] == ':'
+                && FileUtilities.IsSlash(path[2])
+                    ? FileUtilities.ToBackslash(path)
+                    : path;
+        }
+
+        private string GetCachePathKey(string path) => _normalizePathKeys ? NormalizeCachePathKey(path) : path;
+
+        private Dictionary<string, FileState> NormalizeIncomingStates(Dictionary<string, FileState> states)
+        {
+            var normalized = new Dictionary<string, FileState>(states.Count, StringComparer.Ordinal);
+            HashSet<string> ambiguous = null;
+            foreach (KeyValuePair<string, FileState> entry in states)
+            {
+                string key = GetCachePathKey(entry.Key);
+                if (!TryAddFileState(normalized, key, entry.Value))
+                {
+                    (ambiguous ??= new(StringComparer.Ordinal)).Add(key);
+                }
+            }
+            if (ambiguous is not null)
+            {
+                // A legacy cache can contain competing states for the same path. Re-read instead of
+                // choosing an identity based on the serialization order.
+                foreach (string key in ambiguous)
+                {
+                    normalized.Remove(key);
+                }
+            }
+            return normalized;
+        }
+
+        private Dictionary<string, FileState> GetLegacyCompatibleOutgoingStates()
+        {
+            var states = new Dictionary<string, FileState>(instanceLocalOutgoingFileStateCache.Count, StringComparer.OrdinalIgnoreCase);
+            HashSet<string> ambiguous = null;
+            foreach (KeyValuePair<string, FileState> entry in instanceLocalOutgoingFileStateCache)
+            {
+                if (!TryAddFileState(states, entry.Key, entry.Value))
+                {
+                    (ambiguous ??= new(StringComparer.OrdinalIgnoreCase)).Add(entry.Key);
+                }
+            }
+            if (ambiguous is not null)
+            {
+                // Version-6 readers use a case-insensitive dictionary. Do not persist either file of a
+                // case-sensitive pair where an older reader could reuse the wrong assembly's facts.
+                foreach (string key in ambiguous)
+                {
+                    states.Remove(key);
+                }
+            }
+            return states;
+        }
+
+        private static bool TryAddFileState(Dictionary<string, FileState> states, string key, FileState state)
+        {
+#if NET
+            return states.TryAdd(key, state);
+#else
+            if (states.ContainsKey(key))
+            {
+                return false;
+            }
+            states.Add(key, state);
+            return true;
+#endif
         }
 
         /// <summary>
@@ -374,11 +488,12 @@ namespace Microsoft.Build.Tasks
             // invalidation once per assembly per ResolveAssemblyReference session.
 
             CacheStudyObserver?.Invoke("state-request", path);
-            upToDateLocalFileStateCache.TryGetValue(path, out FileState state);
+            string key = GetCachePathKey(path);
+            upToDateLocalFileStateCache.TryGetValue(key, out FileState state);
             if (state == null)
             {   // We haven't seen this file this ResolveAssemblyReference session
-                state = ComputeFileStateFromCachesAndDisk(path);
-                upToDateLocalFileStateCache[path] = state;
+                state = ComputeFileStateFromCachesAndDisk(key, path);
+                upToDateLocalFileStateCache[key] = state;
             }
             else
             {
@@ -388,11 +503,12 @@ namespace Microsoft.Build.Tasks
             return state;
         }
 
-        private FileState ComputeFileStateFromCachesAndDisk(string path)
+        private FileState ComputeFileStateFromCachesAndDisk(string path, string originalPath)
         {
-            DateTime lastModified = GetAndCacheLastModified(path);
+            DateTime lastModified = GetAndCacheLastModified(originalPath);
             bool isCachedInInstance = instanceLocalFileStateCache.TryGetValue(path, out FileState cachedInstanceFileState);
-            bool isCachedInProcess = s_processWideFileStateCache.TryGetValue(path, out FileState cachedProcessFileState);
+            ConcurrentDictionary<string, FileState> processCache = ProcessWideFileStateCache;
+            bool isCachedInProcess = processCache.TryGetValue(path, out FileState cachedProcessFileState);
 
             bool isInstanceFileStateUpToDate = isCachedInInstance && lastModified == cachedInstanceFileState.LastModified;
             bool isProcessFileStateUpToDate = isCachedInProcess && lastModified == cachedProcessFileState.LastModified;
@@ -423,7 +539,7 @@ namespace Microsoft.Build.Tasks
                     // Remember that this FileState was actually used by adding it to the outgoing dictionary.
                     instanceLocalOutgoingFileStateCache[path] = cachedInstanceFileState;
                 }
-                return s_processWideFileStateCache[path] = cachedInstanceFileState;
+                return processCache[path] = cachedInstanceFileState;
             }
 
             // If no up-to-date FileState exists at this point, create one and take ownership
@@ -432,10 +548,11 @@ namespace Microsoft.Build.Tasks
 
         private DateTime GetAndCacheLastModified(string path)
         {
-            if (!instanceLocalLastModifiedCache.TryGetValue(path, out DateTime lastModified))
+            string key = GetCachePathKey(path);
+            if (!instanceLocalLastModifiedCache.TryGetValue(key, out DateTime lastModified))
             {
                 lastModified = getLastWriteTime(path);
-                instanceLocalLastModifiedCache[path] = lastModified;
+                instanceLocalLastModifiedCache[key] = lastModified;
             }
 
             return lastModified;
@@ -454,7 +571,7 @@ namespace Microsoft.Build.Tasks
                 isDirty = true;
             }
 
-            s_processWideFileStateCache[path] = fileState;
+            ProcessWideFileStateCache[path] = fileState;
 
             return fileState;
         }
@@ -594,12 +711,15 @@ namespace Microsoft.Build.Tasks
         /// <param name="log">How to log</param>
         /// <param name="fileExists">Whether a file exists</param>
         /// <param name="taskEnvironment">TaskEnvironment for path resolution</param>
+        /// <param name="normalizePathKeys">Whether to enable the opt-in cache-key prototype.</param>
         /// <returns>A cache representing key aspects of file states.</returns>
-        internal static SystemState DeserializePrecomputedCaches(ITaskItem[] stateFiles, TaskLoggingHelper log, FileExists fileExists, TaskEnvironment taskEnvironment)
+        internal static SystemState DeserializePrecomputedCaches(
+            ITaskItem[] stateFiles, TaskLoggingHelper log, FileExists fileExists, TaskEnvironment taskEnvironment, bool normalizePathKeys = false)
         {
-            SystemState retVal = new SystemState();
+            SystemState retVal = new(normalizePathKeys);
             retVal.isDirty = stateFiles.Length > 0;
             HashSet<string> assembliesFound = new HashSet<string>();
+            Func<ITranslator, SystemState> factory = normalizePathKeys ? static t => new SystemState(t, normalizePathKeys: true) : null;
 
             foreach (ITaskItem stateFile in stateFiles)
             {
@@ -611,7 +731,7 @@ namespace Microsoft.Build.Tasks
                     stateFilePath = stateFileAbsolutePath.Value;
 
                     // Verify that it's a real stateFile. Log message but do not error if not.
-                    sysState = DeserializeCache<SystemState>(stateFileAbsolutePath, log);
+                    sysState = DeserializeCache<SystemState>(stateFileAbsolutePath, log, factory);
                 }
                 else
                 {
@@ -619,7 +739,7 @@ namespace Microsoft.Build.Tasks
                     stateFilePath = stateFile.ToString();
 
                     // Verify that it's a real stateFile. Log message but do not error if not.
-                    sysState = DeserializeCache<SystemState>(stateFilePath, log);
+                    sysState = DeserializeCache<SystemState>(stateFilePath, log, factory);
                 }
 
                 if (sysState == null)

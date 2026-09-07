@@ -2233,17 +2233,19 @@ namespace Microsoft.Build.Tasks
         /// </summary>
         internal void ReadStateFile(FileExists fileExists)
         {
-            _cache = SystemState.DeserializeCache<SystemState>(_stateFile, Log);
+            bool normalizePathKeys = TaskEnvironment.GetEnvironmentVariable("MSBUILDRARCACHEPATHKEYS") == "1";
+            _cache = SystemState.DeserializeCache<SystemState>(
+                _stateFile, Log, normalizePathKeys ? static t => new SystemState(t, normalizePathKeys: true) : null);
 
             // Construct the cache only if we can't find any caches.
             if (_cache == null && AssemblyInformationCachePaths != null && AssemblyInformationCachePaths.Length > 0)
             {
-                _cache = SystemState.DeserializePrecomputedCaches(AssemblyInformationCachePaths, Log, fileExists, TaskEnvironment);
+                _cache = SystemState.DeserializePrecomputedCaches(AssemblyInformationCachePaths, Log, fileExists, TaskEnvironment, normalizePathKeys);
             }
 
             if (_cache == null)
             {
-                _cache = new SystemState();
+                _cache = new SystemState(normalizePathKeys);
             }
         }
 
