@@ -23,6 +23,7 @@ using Microsoft.Build.Framework;
 using Microsoft.Build.Internal;
 using Microsoft.Build.Shared;
 using Constants = Microsoft.Build.Framework.Constants;
+using ExceptionDispatchInfo = System.Runtime.ExceptionServices.ExceptionDispatchInfo;
 
 #nullable disable
 
@@ -160,8 +161,12 @@ namespace Microsoft.Build.BackEnd
         /// <param name="terminateNode">Delegate used to tell the node provider that a context has terminated</param>
         protected void ShutdownAllNodes(bool nodeReuse, NodeContextTerminateDelegate terminateNode)
         {
-            // INodePacketFactory
-            INodePacketFactory factory = new NodePacketFactory();
+            Handshake[] handshakes =
+            [
+                NodeProviderOutOfProc.GetHandshake(nodeReuse, false),
+                NodeProviderOutOfProc.GetHandshake(nodeReuse, true),
+                .. NodeProviderOutOfProcTaskHost.GetShutdownHandshakes(nodeReuse)
+            ];
 
             List<Process> nodeProcesses = GetPossibleRunningNodes().nodeProcesses.ToList();
 
@@ -174,27 +179,95 @@ namespace Microsoft.Build.BackEnd
             // For all processes in the list, send signal to terminate if able to connect
             foreach (Process nodeProcess in nodeProcesses)
             {
-                // A 2013 comment suggested some nodes take this long to respond, so a smaller timeout would miss nodes.
-                int timeout = 30;
-
-                // Attempt to connect to the process with the handshake without low priority.
-                Stream nodeStream = TryConnectToProcess(nodeProcess.Id, timeout, NodeProviderOutOfProc.GetHandshake(nodeReuse, false), out HandshakeResult result);
-
-                if (nodeStream == null)
+                using (nodeProcess)
+                using (Stream nodeStream = TryConnectToProcessForShutdown(nodeProcess.Id, handshakes, out HandshakeResult result, out Handshake handshake))
                 {
-                    // If we couldn't connect attempt to connect to the process with the handshake including low priority.
-                    nodeStream = TryConnectToProcess(nodeProcess.Id, timeout, NodeProviderOutOfProc.GetHandshake(nodeReuse, true), out result);
-                }
+                    if (nodeStream is not null)
+                    {
+                        CommunicationsUtilities.Trace($"Shutting down node with pid = {nodeProcess.Id}");
+                        ShutdownPacketHandler handler = new();
+                        NodePacketFactory factory = new();
+                        factory.RegisterPacketHandler(NodePacketType.NodeShutdown, NodeShutdown.FactoryForDeserialization, handler);
+                        NodeContext nodeContext = new(0, nodeProcess, nodeStream, factory, terminateNode, result.NegotiatedPacketVersion, handshake.HandshakeOptions);
+                        nodeContext.BeginAsyncPacketRead();
+                        nodeContext.SendShutdownPacket();
 
-                if (nodeStream != null)
-                {
-                    // If we're able to connect to such a process, send a packet requesting its termination
-                    CommunicationsUtilities.Trace($"Shutting down node with pid = {nodeProcess.Id}");
-                    NodeContext nodeContext = new NodeContext(0, nodeProcess, nodeStream, factory, terminateNode, result.NegotiatedPacketVersion);
-                    nodeContext.SendData(new NodeBuildComplete(false /* no node reuse */));
-                    nodeStream.Dispose();
+                        // Closing before the acknowledgement can turn a queued shutdown packet
+                        // into ConnectionFailed instead of letting the node finish gracefully.
+                        if (!handler.Completion.Task.Wait(TimeoutForWaitForExit))
+                        {
+                            CommunicationsUtilities.Trace($"Timed out waiting for shutdown acknowledgement from node with pid = {nodeProcess.Id}.");
+                            throw new TimeoutException();
+                        }
+
+                        NodeShutdown shutdown = handler.Completion.Task.Result;
+                        if (shutdown.Reason != NodeShutdownReason.Requested)
+                        {
+                            CommunicationsUtilities.Trace($"Node with pid = {nodeProcess.Id} failed to acknowledge shutdown: {shutdown.Reason}. {shutdown.Exception}");
+                            if (shutdown.Exception is not null)
+                            {
+                                ExceptionDispatchInfo.Capture(shutdown.Exception).Throw();
+                            }
+
+                            throw new IOException();
+                        }
+                    }
                 }
             }
+        }
+
+        internal Stream TryConnectToProcessForShutdown(
+            int nodeProcessId,
+            IReadOnlyList<Handshake> handshakes,
+            out HandshakeResult result,
+            out Handshake connectedHandshake)
+        {
+            Assumed.Positive(handshakes.Count);
+            result = null;
+            connectedHandshake = null;
+            bool handshakeRejected = false;
+
+            // A rejected handshake disconnects the server's pipe before it starts listening again.
+            // Allow one more bounded pass in case the next candidate raced that disconnect.
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                foreach (Handshake handshake in handshakes)
+                {
+                    // Preserve the existing per-attempt timeout; some idle nodes need this long to respond.
+                    Stream stream = TryConnectToProcess(nodeProcessId, 30, handshake, out result);
+                    try
+                    {
+                        if (stream is not null)
+                        {
+                            connectedHandshake = handshake;
+                            Stream connectedStream = stream;
+                            stream = null;
+                            return connectedStream;
+                        }
+
+                        handshakeRejected |= result.Status == HandshakeStatus.VersionMismatch;
+                    }
+                    finally
+                    {
+                        stream?.Dispose();
+                    }
+                }
+
+                if (!handshakeRejected)
+                {
+                    break;
+                }
+            }
+
+            return null;
+        }
+
+        private sealed class ShutdownPacketHandler : INodePacketHandler
+        {
+            internal TaskCompletionSource<NodeShutdown> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public void PacketReceived(int nodeId, INodePacket packet)
+                => Completion.TrySetResult((NodeShutdown)packet);
         }
 
         /// <summary>
@@ -1013,6 +1086,8 @@ namespace Microsoft.Build.BackEnd
             /// </summary>
             private ExitPacketState _exitPacketState;
 
+            private Exception _packetWriteException;
+
             /// <summary>
             /// The minimum packet version supported by both the host and the node.
             /// </summary>
@@ -1198,6 +1273,28 @@ namespace Microsoft.Build.BackEnd
             }
 
             /// <summary>
+            /// Writes the final shutdown packet before the caller disposes this short-lived connection.
+            /// Ordinary build connections keep the stream open while the asynchronous writer runs.
+            /// </summary>
+            internal void SendShutdownPacket()
+            {
+                SendData(new NodeBuildComplete(false));
+                if (!_drainPacketQueueThread.Join(TimeoutForWaitForExit))
+                {
+                    CommunicationsUtilities.Trace($"Timed out writing the shutdown packet to node with pid = {_process.Id}.");
+                    throw new TimeoutException();
+                }
+
+                _packetEnqueued.Dispose();
+                _packetQueueDrainDelayCancellation.Dispose();
+
+                if (_packetWriteException is not null)
+                {
+                    ExceptionDispatchInfo.Capture(_packetWriteException).Throw();
+                }
+            }
+
+            /// <summary>
             /// Marks an outgoing config <see cref="InvariantPayloadTransferMode.Identical"/> when its
             /// environment matches the connection baseline (leaving the dictionary off the wire); otherwise sends
             /// it in full and updates the baseline. Only <see cref="DrainPacketQueue"/> calls this, in wire order,
@@ -1316,11 +1413,13 @@ namespace Microsoft.Build.BackEnd
                         }
                         catch (IOException e)
                         {
+                            context._packetWriteException ??= e;
                             // Do nothing here because any exception will be caught by the async read handler
                             CommunicationsUtilities.Trace(context._nodeId, $"EXCEPTION in SendData: {e}");
                         }
-                        catch (ObjectDisposedException) // This happens if a child dies unexpectedly
+                        catch (ObjectDisposedException e) // This happens if a child dies unexpectedly
                         {
+                            context._packetWriteException ??= e;
                             // Do nothing here because any exception will be caught by the async read handler
                         }
 

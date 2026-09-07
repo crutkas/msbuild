@@ -180,6 +180,45 @@ namespace Microsoft.Build.BackEnd
             }
         }
 
+        internal static IEnumerable<Handshake> GetShutdownHandshakes(bool nodeReuse)
+        {
+            // Use the same NET task-host parameters as a build. The resolved SDK, rather than
+            // the parent's architecture, determines the task host's architecture.
+            yield return GetHandshake(CommunicationsUtilities.GetHandshakeOptions(
+                taskHost: true,
+                taskHostParameters: new TaskHostParameters(XMakeAttributes.MSBuildRuntimeValues.net, XMakeAttributes.GetCurrentMSBuildArchitecture()),
+                nodeReuse: nodeReuse));
+
+            if (!NativeMethodsShared.IsWindows)
+            {
+                yield break;
+            }
+
+            string[] architectures =
+            [
+                XMakeAttributes.MSBuildArchitectureValues.x86,
+                XMakeAttributes.MSBuildArchitectureValues.x64,
+                XMakeAttributes.MSBuildArchitectureValues.arm64
+            ];
+
+            foreach (string architecture in architectures)
+            {
+                yield return GetHandshake(CommunicationsUtilities.GetHandshakeOptions(
+                    taskHost: true,
+                    taskHostParameters: new TaskHostParameters(XMakeAttributes.MSBuildRuntimeValues.clr4, architecture),
+                    nodeReuse: nodeReuse));
+
+                // CLR2 has no ARM64 host and never sets the node-reuse bit.
+                if (architecture != XMakeAttributes.MSBuildArchitectureValues.arm64)
+                {
+                    yield return GetHandshake(CommunicationsUtilities.GetHandshakeOptions(
+                        taskHost: true,
+                        taskHostParameters: new TaskHostParameters(XMakeAttributes.MSBuildRuntimeValues.clr2, architecture),
+                        nodeReuse: nodeReuse));
+                }
+            }
+        }
+
         /// <summary>
         /// Instantiates a new MSBuild process acting as a child node.
         /// </summary>
@@ -758,13 +797,12 @@ namespace Microsoft.Build.BackEnd
                 if (Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.CLR2))
                 {
                     string msbuildLocation = GetMSBuildExecutablePathForNonNETRuntimes(hostContext);
-                    string toolsDirectory = Path.GetDirectoryName(msbuildLocation) ?? string.Empty;
-                    return new NodeLaunchData(msbuildLocation, string.Empty, new Handshake(hostContext, toolsDirectory));
+                    return new NodeLaunchData(msbuildLocation, string.Empty, GetHandshake(hostContext));
                 }
 #endif
 
                 // CLR4 task host (MSBuild.exe on .NET Framework)
-                return new NodeLaunchData(GetMSBuildExecutablePathForNonNETRuntimes(hostContext), BuildCommandLineArgs(IsNodeReuseEnabled(hostContext)), new Handshake(hostContext));
+                return new NodeLaunchData(GetMSBuildExecutablePathForNonNETRuntimes(hostContext), BuildCommandLineArgs(IsNodeReuseEnabled(hostContext)), GetHandshake(hostContext));
             }
         }
 
@@ -774,6 +812,28 @@ namespace Microsoft.Build.BackEnd
         /// </summary>
         private static bool IsNodeReuseEnabled(HandshakeOptions hostContext) =>
             Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.NodeReuse) && !Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.CLR2);
+
+        internal static Handshake GetHandshake(HandshakeOptions hostContext, string msbuildAssemblyPath = null)
+        {
+            Assumed.True(Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.TaskHost));
+
+            if (Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.CLR2))
+            {
+                string toolsDirectory = Path.GetDirectoryName(GetMSBuildExecutablePathForNonNETRuntimes(hostContext)) ?? string.Empty;
+                return new Handshake(hostContext, toolsDirectory);
+            }
+
+            // A Framework parent launches a NET task host from a separately resolved SDK.
+            // On NET, both sides must use BuildEnvironmentHelper's canonical tools directory
+            // instead of a property path that may have different symlink spelling on Unix.
+#if !RUNTIME_TYPE_NETCORE
+            if (Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.NET) && msbuildAssemblyPath is not null)
+            {
+                return new Handshake(hostContext, msbuildAssemblyPath);
+            }
+#endif
+            return new Handshake(hostContext);
+        }
 
         /// <summary>
         /// Resolves whether to use the MSBuild app host or fall back to dotnet.exe.
@@ -792,24 +852,7 @@ namespace Microsoft.Build.BackEnd
             string commandLineArgs = BuildCommandLineArgs(nodeReuseEnabled);
             (string launchPath, bool useAppHost) = ResolveNetTaskHostLaunchPath(msbuildAssemblyPath);
 
-            // The child task host (NodeEndpointOutOfProcTaskHost) computes its handshake
-            // toolsDirectory from BuildEnvironmentHelper.Instance.MSBuildToolsDirectoryRoot,
-            // which derives from AppContext.BaseDirectory (resolves symlinks).
-            //
-            // On .NET Framework, the parent MSBuild (VS) is in a different directory than the
-            // child .NET task host (SDK), so we must pass msbuildAssemblyPath explicitly to
-            // match the child's location. Windows has no symlink issues so this is safe.
-            //
-            // On .NET Core, parent and child are always from the same SDK directory. Passing
-            // msbuildAssemblyPath from $(NetCoreSdkRoot) can cause a handshake mismatch on
-            // macOS where /tmp -> /private/tmp symlink means the property value differs from
-            // AppContext.BaseDirectory. By omitting toolsDirectory, both sides default to
-            // BuildEnvironmentHelper which resolves symlinks consistently.
-#if RUNTIME_TYPE_NETCORE
-            Handshake handshake = new Handshake(hostContext);
-#else
-            Handshake handshake = new Handshake(hostContext, toolsDirectory: msbuildAssemblyPath);
-#endif
+            Handshake handshake = GetHandshake(hostContext, msbuildAssemblyPath);
 
             if (useAppHost)
             {
