@@ -176,11 +176,25 @@ namespace Microsoft.Build.BackEnd
             // Search for all instances of msbuildtaskhost process and add them to the process list
             nodeProcesses.AddRange(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(msbuildtaskhostExeName)));
 
+#if NETFRAMEWORK
+            NodeProviderOutOfProcTaskHost.AddRegisteredTaskHosts(nodeProcesses, nodeReuse);
+#endif
+
             // For all processes in the list, send signal to terminate if able to connect
             foreach (Process nodeProcess in nodeProcesses)
             {
+                IReadOnlyList<Handshake> processHandshakes = handshakes;
+#if NETFRAMEWORK
+                Handshake registeredHandshake = NodeProviderOutOfProcTaskHost.GetRegisteredShutdownHandshake(nodeProcess, nodeReuse);
+                if (registeredHandshake is not null)
+                {
+                    // A Framework parent may have acquired this exact task host from another SDK.
+                    // Use that authenticated launch identity, not identities of installed SDKs.
+                    processHandshakes = [registeredHandshake];
+                }
+#endif
                 using (nodeProcess)
-                using (Stream nodeStream = TryConnectToProcessForShutdown(nodeProcess.Id, handshakes, out HandshakeResult result, out Handshake handshake))
+                using (Stream nodeStream = TryConnectToProcessForShutdown(nodeProcess.Id, processHandshakes, out HandshakeResult result, out Handshake handshake))
                 {
                     if (nodeStream is not null)
                     {
@@ -211,6 +225,10 @@ namespace Microsoft.Build.BackEnd
 
                             throw new IOException();
                         }
+
+#if NETFRAMEWORK
+                        NodeProviderOutOfProcTaskHost.ForgetShutdownHandshake(nodeProcess.Id, handshake);
+#endif
                     }
                 }
             }

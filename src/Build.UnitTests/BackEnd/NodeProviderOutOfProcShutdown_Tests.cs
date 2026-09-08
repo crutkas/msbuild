@@ -51,7 +51,7 @@ public sealed class NodeProviderOutOfProcShutdown_Tests
 
     [Theory]
     [MemberData(nameof(TaskHostConfigurations))]
-    public void ShutdownCandidatesUseTheLaunchHandshake(string runtime, string architecture, bool reuse)
+    public void DefaultShutdownCandidatesUseTheLocalToolsIdentity(string runtime, string architecture, bool reuse)
     {
         HandshakeOptions options = CommunicationsUtilities.GetHandshakeOptions(
             taskHost: true,
