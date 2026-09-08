@@ -71,16 +71,9 @@ internal class Handshake
     {
         HandshakeOptions = nodeType;
 
-#if NETFRAMEWORK
         Assumed.True(
             toolsDirectory is null || IsNetTaskHost || IsClr2TaskHost,
             $"{toolsDirectory} should only be provided for .NET or CLR2 TaskHost nodes.");
-#else
-        // IsNetTaskHost covers the case when NET process spawns NET TaskHost.
-        Assumed.True(
-            toolsDirectory is null || IsNetTaskHost,
-            $"{toolsDirectory} should not have been provided.");
-#endif
 
         toolsDirectory ??= BuildEnvironmentHelper.Instance.MSBuildToolsDirectoryRoot;
 
@@ -208,10 +201,8 @@ internal class Handshake
         return true;
     }
 
-#if NETFRAMEWORK
     private bool IsClr2TaskHost
         => IsHandshakeOptionEnabled(HandshakeOptions, HandshakeOptions.CLR2 | HandshakeOptions.TaskHost);
-#endif
 
     private static HandshakeComponents CreateNetTaskHostComponents(int options, int salt, int sessionId) => new(
         options,

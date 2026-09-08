@@ -132,6 +132,15 @@ namespace Microsoft.Build.BackEnd
         /// </summary>
         private NodePacketFactory _localPacketFactory;
 
+#if NETFRAMEWORK
+        // EndBuild clears the connected contexts, but reusable SDK task hosts outlive both
+        // the build and its BuildManager. Retain only authenticated, process-bound identities.
+        private static readonly object s_shutdownHandshakesLock = new();
+        private static readonly Dictionary<int, RegisteredTaskHost> s_shutdownHandshakes = [];
+
+        private sealed record RegisteredTaskHost(Process Process, string ParentHandshakeKey, Handshake Handshake);
+#endif
+
         /// <summary>
         /// Constructor.
         /// </summary>
@@ -179,6 +188,204 @@ namespace Microsoft.Build.BackEnd
                 return name;
             }
         }
+
+        internal static IEnumerable<Handshake> GetShutdownHandshakes(bool nodeReuse)
+        {
+            // Use the same NET task-host parameters as a build. The resolved SDK, rather than
+            // the parent's architecture, determines the task host's architecture.
+            yield return GetNetShutdownHandshake(nodeReuse);
+
+            if (!NativeMethodsShared.IsWindows)
+            {
+                yield break;
+            }
+
+            string[] architectures =
+            [
+                XMakeAttributes.MSBuildArchitectureValues.x86,
+                XMakeAttributes.MSBuildArchitectureValues.x64,
+                XMakeAttributes.MSBuildArchitectureValues.arm64
+            ];
+
+            foreach (string architecture in architectures)
+            {
+                yield return GetHandshake(CommunicationsUtilities.GetHandshakeOptions(
+                    taskHost: true,
+                    taskHostParameters: new TaskHostParameters(XMakeAttributes.MSBuildRuntimeValues.clr4, architecture),
+                    nodeReuse: nodeReuse));
+
+                // CLR2 has no ARM64 host and never sets the node-reuse bit.
+                if (architecture != XMakeAttributes.MSBuildArchitectureValues.arm64)
+                {
+                    yield return GetHandshake(CommunicationsUtilities.GetHandshakeOptions(
+                        taskHost: true,
+                        taskHostParameters: new TaskHostParameters(XMakeAttributes.MSBuildRuntimeValues.clr2, architecture),
+                        nodeReuse: nodeReuse));
+                }
+            }
+        }
+
+        private static Handshake GetNetShutdownHandshake(bool nodeReuse)
+            => GetHandshake(CommunicationsUtilities.GetHandshakeOptions(
+                taskHost: true,
+                taskHostParameters: new TaskHostParameters(XMakeAttributes.MSBuildRuntimeValues.net, XMakeAttributes.GetCurrentMSBuildArchitecture()),
+                nodeReuse: nodeReuse));
+
+#if NETFRAMEWORK
+        internal static void AddRegisteredTaskHosts(List<Process> processes, bool nodeReuse)
+        {
+            lock (s_shutdownHandshakesLock)
+            {
+                RemoveExitedTaskHosts();
+                string parentHandshakeKey = GetNetShutdownHandshake(nodeReuse).GetKey();
+                HashSet<int> discovered = [.. processes.Select(process => process.Id)];
+                foreach (var pair in s_shutdownHandshakes)
+                {
+                    RegisteredTaskHost registered = pair.Value;
+                    if (registered.ParentHandshakeKey != parentHandshakeKey || !discovered.Add(pair.Key))
+                    {
+                        continue;
+                    }
+
+                    // The SDK's dotnet host need not have the Framework parent's process name.
+                    // Extend discovery only with PIDs of successfully acquired, live task hosts.
+                    Process process = null;
+                    try
+                    {
+                        process = Process.GetProcessById(pair.Key);
+                        processes.Add(process);
+                        process = null;
+                    }
+                    catch (ArgumentException e) when (registered.Process.HasExited)
+                    {
+                        CommunicationsUtilities.Trace($"Task host PID {pair.Key} exited during shutdown discovery: {e.Message}");
+                    }
+                    finally
+                    {
+                        process?.Dispose();
+                    }
+                }
+            }
+        }
+
+        internal static Handshake GetRegisteredShutdownHandshake(Process process, bool nodeReuse)
+        {
+            lock (s_shutdownHandshakesLock)
+            {
+                if (!s_shutdownHandshakes.TryGetValue(process.Id, out RegisteredTaskHost registered)
+                    || registered.ParentHandshakeKey != GetNetShutdownHandshake(nodeReuse).GetKey())
+                {
+                    return null;
+                }
+
+                try
+                {
+                    if (!registered.Process.HasExited && registered.Process.StartTime == process.StartTime)
+                    {
+                        return registered.Handshake;
+                    }
+                }
+                catch (InvalidOperationException e) when (registered.Process.HasExited)
+                {
+                    CommunicationsUtilities.Trace($"Task host PID {process.Id} exited during shutdown discovery: {e.Message}");
+                }
+                catch (System.ComponentModel.Win32Exception e) when (registered.Process.HasExited)
+                {
+                    CommunicationsUtilities.Trace($"Task host PID {process.Id} exited during shutdown discovery: {e.Message}");
+                }
+            }
+
+            return null;
+        }
+
+        internal static void ForgetShutdownHandshake(int processId, Handshake handshake)
+        {
+            lock (s_shutdownHandshakesLock)
+            {
+                if (s_shutdownHandshakes.TryGetValue(processId, out RegisteredTaskHost registered)
+                    && ReferenceEquals(registered.Handshake, handshake))
+                {
+                    s_shutdownHandshakes.Remove(processId);
+                    registered.Process.Dispose();
+                }
+            }
+        }
+
+        private static void RememberShutdownHandshake(Process connectedProcess, Handshake handshake)
+        {
+            if (!Handshake.IsHandshakeOptionEnabled(handshake.HandshakeOptions, HandshakeOptions.NET | HandshakeOptions.NodeReuse)
+                || Handshake.IsHandshakeOptionEnabled(handshake.HandshakeOptions, HandshakeOptions.SidecarTaskHost))
+            {
+                return;
+            }
+
+            Process process = null;
+            try
+            {
+                process = Process.GetProcessById(connectedProcess.Id);
+                // Own a separate handle: disposing a connected NodeContext must not lose this
+                // identity, and a recycled PID must never inherit a previous SDK's handshake.
+                _ = process.Handle;
+                if (process.StartTime != connectedProcess.StartTime)
+                {
+                    CommunicationsUtilities.Trace($"Task host PID {process.Id} exited before its shutdown identity could be recorded.");
+                    return;
+                }
+
+                string parentHandshakeKey = GetHandshake(handshake.HandshakeOptions).GetKey();
+                lock (s_shutdownHandshakesLock)
+                {
+                    RemoveExitedTaskHosts();
+                    if (s_shutdownHandshakes.TryGetValue(process.Id, out RegisteredTaskHost previous))
+                    {
+                        previous.Process.Dispose();
+                    }
+
+                    s_shutdownHandshakes[process.Id] = new(process, parentHandshakeKey, handshake);
+                    process = null;
+                }
+            }
+            catch (ArgumentException e) when (connectedProcess.HasExited)
+            {
+                CommunicationsUtilities.Trace($"Task host PID {connectedProcess.Id} exited before shutdown registration: {e.Message}");
+            }
+            catch (InvalidOperationException e) when (connectedProcess.HasExited)
+            {
+                CommunicationsUtilities.Trace($"Task host PID {connectedProcess.Id} exited before shutdown registration: {e.Message}");
+            }
+            catch (System.ComponentModel.Win32Exception e) when (connectedProcess.HasExited)
+            {
+                CommunicationsUtilities.Trace($"Task host PID {connectedProcess.Id} exited before shutdown registration: {e.Message}");
+            }
+            finally
+            {
+                process?.Dispose();
+            }
+        }
+
+        // Called only under s_shutdownHandshakesLock. Pruning at registration keeps the
+        // registry bounded by live acquired hosts, not the number of builds or SDK paths.
+        private static void RemoveExitedTaskHosts()
+        {
+            List<int> exited = null;
+            foreach (var pair in s_shutdownHandshakes)
+            {
+                if (pair.Value.Process.HasExited)
+                {
+                    (exited ??= []).Add(pair.Key);
+                }
+            }
+
+            if (exited is not null)
+            {
+                foreach (int processId in exited)
+                {
+                    s_shutdownHandshakes[processId].Process.Dispose();
+                    s_shutdownHandshakes.Remove(processId);
+                }
+            }
+        }
+#endif
 
         /// <summary>
         /// Instantiates a new MSBuild process acting as a child node.
@@ -739,6 +946,13 @@ namespace Microsoft.Build.BackEnd
                 NodeContextTerminated,
                 1);
 
+#if NETFRAMEWORK
+            if (nodeContexts.Count == 1)
+            {
+                RememberShutdownHandshake(nodeContexts[0].Process, nodeLaunchData.Handshake);
+            }
+#endif
+
             return nodeContexts.Count == 1;
 
             // Resolves the node launch configuration based on the host context.
@@ -758,13 +972,12 @@ namespace Microsoft.Build.BackEnd
                 if (Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.CLR2))
                 {
                     string msbuildLocation = GetMSBuildExecutablePathForNonNETRuntimes(hostContext);
-                    string toolsDirectory = Path.GetDirectoryName(msbuildLocation) ?? string.Empty;
-                    return new NodeLaunchData(msbuildLocation, string.Empty, new Handshake(hostContext, toolsDirectory));
+                    return new NodeLaunchData(msbuildLocation, string.Empty, GetHandshake(hostContext));
                 }
 #endif
 
                 // CLR4 task host (MSBuild.exe on .NET Framework)
-                return new NodeLaunchData(GetMSBuildExecutablePathForNonNETRuntimes(hostContext), BuildCommandLineArgs(IsNodeReuseEnabled(hostContext)), new Handshake(hostContext));
+                return new NodeLaunchData(GetMSBuildExecutablePathForNonNETRuntimes(hostContext), BuildCommandLineArgs(IsNodeReuseEnabled(hostContext)), GetHandshake(hostContext));
             }
         }
 
@@ -774,6 +987,28 @@ namespace Microsoft.Build.BackEnd
         /// </summary>
         private static bool IsNodeReuseEnabled(HandshakeOptions hostContext) =>
             Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.NodeReuse) && !Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.CLR2);
+
+        internal static Handshake GetHandshake(HandshakeOptions hostContext, string msbuildAssemblyPath = null)
+        {
+            Assumed.True(Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.TaskHost));
+
+            if (Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.CLR2))
+            {
+                string toolsDirectory = Path.GetDirectoryName(GetMSBuildExecutablePathForNonNETRuntimes(hostContext)) ?? string.Empty;
+                return new Handshake(hostContext, toolsDirectory);
+            }
+
+            // A Framework parent launches a NET task host from a separately resolved SDK.
+            // On NET, both sides must use BuildEnvironmentHelper's canonical tools directory
+            // instead of a property path that may have different symlink spelling on Unix.
+#if !RUNTIME_TYPE_NETCORE
+            if (Handshake.IsHandshakeOptionEnabled(hostContext, HandshakeOptions.NET) && msbuildAssemblyPath is not null)
+            {
+                return new Handshake(hostContext, msbuildAssemblyPath);
+            }
+#endif
+            return new Handshake(hostContext);
+        }
 
         /// <summary>
         /// Resolves whether to use the MSBuild app host or fall back to dotnet.exe.
@@ -792,24 +1027,7 @@ namespace Microsoft.Build.BackEnd
             string commandLineArgs = BuildCommandLineArgs(nodeReuseEnabled);
             (string launchPath, bool useAppHost) = ResolveNetTaskHostLaunchPath(msbuildAssemblyPath);
 
-            // The child task host (NodeEndpointOutOfProcTaskHost) computes its handshake
-            // toolsDirectory from BuildEnvironmentHelper.Instance.MSBuildToolsDirectoryRoot,
-            // which derives from AppContext.BaseDirectory (resolves symlinks).
-            //
-            // On .NET Framework, the parent MSBuild (VS) is in a different directory than the
-            // child .NET task host (SDK), so we must pass msbuildAssemblyPath explicitly to
-            // match the child's location. Windows has no symlink issues so this is safe.
-            //
-            // On .NET Core, parent and child are always from the same SDK directory. Passing
-            // msbuildAssemblyPath from $(NetCoreSdkRoot) can cause a handshake mismatch on
-            // macOS where /tmp -> /private/tmp symlink means the property value differs from
-            // AppContext.BaseDirectory. By omitting toolsDirectory, both sides default to
-            // BuildEnvironmentHelper which resolves symlinks consistently.
-#if RUNTIME_TYPE_NETCORE
-            Handshake handshake = new Handshake(hostContext);
-#else
-            Handshake handshake = new Handshake(hostContext, toolsDirectory: msbuildAssemblyPath);
-#endif
+            Handshake handshake = GetHandshake(hostContext, msbuildAssemblyPath);
 
             if (useAppHost)
             {

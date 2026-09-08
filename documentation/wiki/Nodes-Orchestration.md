@@ -33,6 +33,30 @@ Endpoints (nodes) communicate via named pipes (Windows or named pipes API implem
 
 The validation of transport is done via [proprietary handshake](https://github.com/dotnet/msbuild/blob/main/src/Build/BackEnd/Components/Communications/NodeProviderOutOfProcBase.cs#L501-L508).
 
+### Shutting down reusable nodes
+
+`dotnet build-server shutdown --msbuild` calls `BuildManager.ShutdownAllNodes()`.
+After stopping the resident server, it discovers idle worker and task-host processes.
+Shutdown uses the normal worker handshakes (including low-priority workers) and the
+task-host launch handshakes for .NET and, on Windows, CLR4 and CLR2 architectures.
+User, elevation, tools-directory salt, version, and reuse identity checks still apply;
+shutdown does not use a wildcard handshake or terminate processes by name.
+
+A .NET Framework process also remembers the SDK launch handshake of each reusable
+.NET task host it successfully acquires. These records survive end-build resets and
+BuildManager disposal, but apply only to the same live child process and parent
+handshake identity. Shutdown does not enumerate other installed SDKs. A Framework
+process also uses the recorded PIDs to discover SDK hosts launched through a
+`dotnet` fallback with a different process name. A process with no acquisition
+record cannot use its own tools-root identity to shut down an SDK's task hosts;
+initiate shutdown from that SDK instead.
+
+Once a compatible node connects, shutdown writes `NodeBuildComplete(false)` and waits
+for its shutdown acknowledgement before closing the pipe. A reusable task host must
+honor that explicit non-reuse request rather than returning to its idle pool.
+`MSBUILDNODEHANDSHAKESALT` can isolate a build and its shutdown command from other
+compatible nodes on the same machine.
+
 
 ## Orchestration
 
@@ -68,5 +92,3 @@ Once a `project instance` is assigned to a worker node - it is locked to that no
 Scheduler can (opt-in) dump a graph of dependencies from last build into a text file and then use it in the next build (with option of [various scheduling algorithms](https://github.com/dotnet/msbuild/blob/7cfb36cb90d1c9cc34bc4e0910d0c9ef42ee47b6/src/Build/BackEnd/Components/Scheduler/Scheduler.cs#L833))
 
 Another mode of building is `graph build` - where project is build only once all its dependencies are resolved (so the build graph needs to be known and unchanged upfront).
-
-
